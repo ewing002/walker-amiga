@@ -6,10 +6,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <commdlg.h>
 
-enum { ID_WIN = 100, ID_FS, ID_WSIZE, ID_FSIZE, ID_FILTER, ID_SOUND, ID_SPEECH, ID_CHEAT, ID_START, ID_SAVE, ID_VOL, ID_MOUSE, ID_PADR, ID_PADL, ID_LOAD, ID_EFFECT, ID_SCAN, ID_CURVE, ID_AUTO, ID_KEY0 = 200 };
+enum { ID_WIN = 100, ID_FS, ID_WSIZE, ID_FSIZE, ID_FILTER, ID_SOUND, ID_SPEECH, ID_CHEAT, ID_START, ID_SAVE, ID_VOL, ID_MOUSE, ID_PADR, ID_PADL, ID_LOAD, ID_EFFECT, ID_SCAN, ID_CURVE, ID_AUTO, ID_BUILD, ID_KEY0 = 200 };
 
-static HWND h_win, h_fs, h_wsize, h_fsize, h_filter, h_sound, h_speech, h_cheat, h_vol, h_mouse, h_vol_t, h_mouse_t, h_padr, h_padl, h_padr_t, h_padl_t, h_load, h_effect, h_scan, h_scan_t, h_curve, h_curve_t, h_auto, h_start;
+static HWND h_win, h_fs, h_wsize, h_fsize, h_filter, h_sound, h_speech, h_cheat, h_vol, h_mouse, h_vol_t, h_mouse_t, h_padr, h_padl, h_padr_t, h_padl_t, h_load, h_effect, h_scan, h_scan_t, h_curve, h_curve_t, h_auto, h_start, h_gstat, h_build;
 /* keyboard bindings: ini key suffix, label; the values are SDL key names */
 static const struct { const char *ini, *label; } keyact[6] = {
     { "key_fire", "Fire (left button)" }, { "key_lock", "Lock-on (right button)" }, { "key_up", "Move up" },
@@ -63,6 +64,138 @@ static int auto_selected(void)
     return i >= 0 && i < N_AUTO ? auto_choices[i] : 10;
 }
 
+/* Game files: the exe is built on this machine from the user's own disks (nothing of the game is shipped).
+ * The button runs  toolchain\python\python.exe tools\build.py --disks ...  (see bootstrap.ps1 / build.py) hidden,
+ * its output goes to build.log and the last "[n/m] text" line is shown as the progress. */
+#define ID_BTIMER 2
+static char repo[MAX_PATH], build_py[MAX_PATH], python_exe[MAX_PATH], toolchain[MAX_PATH], build_log[MAX_PATH];
+static HANDLE build_proc;
+static int tools_ok, game_ok;
+
+static int exists(const char *f) { return GetFileAttributesA(f) != INVALID_FILE_ATTRIBUTES; }
+
+static void find_paths(void)
+{
+    snprintf(repo, sizeof repo, "%s", dir);
+    size_t n = strlen(repo);
+    if (n > 1) repo[n - 1] = 0;                              /* drop the trailing backslash */
+    char *sl = strrchr(repo, '\\');
+    if (sl) sl[1] = 0;                                       /* the folder above the launcher's */
+    snprintf(build_py, sizeof build_py, "%stools\\build.py", repo);
+    snprintf(toolchain, sizeof toolchain, "%stoolchain", repo);
+    snprintf(python_exe, sizeof python_exe, "%s\\python\\python.exe", toolchain);
+    snprintf(build_log, sizeof build_log, "%sbuild.log", dir);
+    tools_ok = exists(build_py) && exists(python_exe);
+    char f[MAX_PATH + 32];
+    snprintf(f, sizeof f, "%swalker.exe", dir);
+    game_ok = exists(f);
+    snprintf(f, sizeof f, "%sdata\\gmanager.ppp", dir);
+    game_ok = game_ok && exists(f);
+}
+
+static void set_status(void)
+{
+    const char *t = build_proc ? "Building ... (a few minutes, please wait)"
+        : game_ok ? "Ready: the game is built and can be started."
+        : tools_ok ? "Not built yet: choose your Walker disks (3 x .adf, or a .zip with them)."
+        : "Not built yet. Run Walker.bat (it fetches the build tools), then choose your disks here.";
+    SetWindowTextA(h_gstat, t);
+    EnableWindow(h_build, tools_ok && !build_proc);
+    EnableWindow(h_start, game_ok && !build_proc);
+}
+
+static void start_build(HWND h, char **files, int nfiles)
+{
+    if (build_proc || !tools_ok || nfiles < 1) return;
+    char cmd[8192], outdir[MAX_PATH];
+    snprintf(outdir, sizeof outdir, "%s", dir);
+    if (outdir[0] && outdir[strlen(outdir) - 1] == '\\') outdir[strlen(outdir) - 1] = 0;     /* a trailing backslash would escape the closing quote */
+    int n = snprintf(cmd, sizeof cmd, "\"%s\" \"%s\" --out \"%s\" --toolchain \"%s\" --disks", python_exe, build_py, outdir, toolchain);
+    for (int i = 0; i < nfiles && n < (int)sizeof cmd - MAX_PATH - 8; i++) n += snprintf(cmd + n, sizeof cmd - n, " \"%s\"", files[i]);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE lg = CreateFileA(build_log, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    STARTUPINFOA si = { sizeof si };
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = si.hStdError = lg;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi;
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, repo, &si, &pi);
+    if (lg != INVALID_HANDLE_VALUE) CloseHandle(lg);
+    if (!ok) { MessageBoxA(h, "The build could not be started.", "Walker", MB_ICONERROR); return; }
+    CloseHandle(pi.hThread);
+    build_proc = pi.hProcess;
+    countdown = 0; KillTimer(h, ID_TIMER); show_countdown();      /* the auto-start must not fire while building */
+    SetTimer(h, ID_BTIMER, 500, NULL);
+    set_status();
+}
+
+/* the last lines of build.log; progress = the last "[n/m]" line */
+static void read_log(char *prog, size_t pn, char *tail, size_t tn)
+{
+    prog[0] = tail[0] = 0;
+    FILE *f = fopen(build_log, "rb");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (line[0] == '[') snprintf(prog, pn, "%s", line);
+        size_t l = strlen(tail);
+        if (strlen(line) + l + 2 < tn) { snprintf(tail + l, tn - l, "%s\n", line); }
+        else { memmove(tail, tail + tn / 2, l - tn / 2); tail[l - tn / 2] = 0; snprintf(tail + strlen(tail), tn - strlen(tail), "%s\n", line); }
+    }
+    fclose(f);
+}
+
+static void build_tick(HWND h)
+{
+    char prog[512], tail[4096];
+    read_log(prog, sizeof prog, tail, sizeof tail);
+    DWORD code = STILL_ACTIVE;
+    GetExitCodeProcess(build_proc, &code);
+    if (code == STILL_ACTIVE) {
+        char t[600];
+        snprintf(t, sizeof t, "Building ... %s", prog[0] ? prog : "starting");
+        SetWindowTextA(h_gstat, t);
+        return;
+    }
+    CloseHandle(build_proc); build_proc = NULL;
+    KillTimer(h, ID_BTIMER);
+    find_paths();
+    set_status();
+    if (code != 0 || !game_ok) {
+        char m[4300];
+        snprintf(m, sizeof m, "The build did not finish.\n\n%s\n(the full log is %s)", tail, build_log);
+        MessageBoxA(h, m, "Walker", MB_ICONERROR);
+    } else {
+        SetWindowTextA(h_gstat, "Done. The game is built and ready: press Start.");
+    }
+}
+
+static void choose_disks(HWND h)
+{
+    static char buf[32768];
+    buf[0] = 0;
+    OPENFILENAMEA o = { sizeof o };
+    o.hwndOwner = h;
+    o.lpstrFilter = "Walker disks (*.adf;*.zip)\0*.adf;*.zip\0All files\0*.*\0";
+    o.lpstrFile = buf; o.nMaxFile = sizeof buf;
+    o.lpstrTitle = "Choose your Walker disk images (all three .adf files, or a .zip holding them)";
+    o.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameA(&o)) return;
+    static char paths[64][MAX_PATH];
+    char *names[64];
+    int n = 0;
+    char *p = buf;
+    size_t l0 = strlen(p);
+    if (p[l0 + 1] == 0) { snprintf(paths[0], MAX_PATH, "%s", p); names[n++] = paths[0]; }     /* one file: the full path */
+    else {
+        char *folder = p;
+        p += l0 + 1;
+        while (*p && n < 64) { snprintf(paths[n], MAX_PATH, "%s\\%s", folder, p); names[n] = paths[n]; n++; p += strlen(p) + 1; }
+    }
+    start_build(h, names, n);
+}
+
 static void enable_parts(void)
 {
     int fs = SendMessage(h_fs, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -102,6 +235,28 @@ static void save_ini(void)
     }
 }
 
+/* After a successful build the repository folder holds only leftovers (the build tools, the translated code, the
+ * unpacked game files; the game keeps its own copy of what it needs in game\). Once the game has started and
+ * kept running, they are deleted. build.py leaves game\cleanup.pending to say that this is a fresh build. */
+static void cleanup_after_build(void)
+{
+    char mark[MAX_PATH + 32], f[MAX_PATH + 32], cmd[8 * MAX_PATH];
+    snprintf(mark, sizeof mark, "%scleanup.pending", dir);
+    if (!exists(mark)) return;
+    snprintf(f, sizeof f, "%sWalker.bat", repo);
+    snprintf(cmd, sizeof cmd, "%stools\\build.py", repo);
+    DeleteFileA(mark);
+    if (!exists(f) || !exists(cmd)) return;                  /* not the layout Walker.bat creates: leave everything alone */
+    snprintf(cmd, sizeof cmd, "cmd.exe /c rmdir /s /q \"%stoolchain\" \"%sbuild\" \"%sgen_all\" \"%sraw\" \"%sdata\" \"%stools\\__pycache__\" \"%stools\\recomp\\__pycache__\"",
+             repo, repo, repo, repo, repo, repo, repo);
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, repo, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 120000);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+}
+
 static void start_game(HWND parent)
 {
     char exe[MAX_PATH + 16], cmd[MAX_PATH + 32];
@@ -110,10 +265,18 @@ static void start_game(HWND parent)
     STARTUPINFOA si = { sizeof si };
     PROCESS_INFORMATION pi;
     if (!CreateProcessA(exe, cmd, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi)) {
-        MessageBoxA(parent, "walker.exe was not found next to the launcher.", "Walker", MB_ICONERROR);
+        MessageBoxA(parent, "walker.exe was not found next to the launcher: choose your disks to build it.", "Walker", MB_ICONERROR);
         return;
     }
-    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    char mark[MAX_PATH + 32];
+    snprintf(mark, sizeof mark, "%scleanup.pending", dir);
+    if (exists(mark)) {
+        ShowWindow(parent, SW_HIDE);
+        /* the game still running after 10 s = it started properly (a crash at start-up keeps the files for a retry) */
+        if (WaitForSingleObject(pi.hProcess, 10000) == WAIT_TIMEOUT) cleanup_after_build();
+    }
+    CloseHandle(pi.hProcess);
 }
 
 static HWND label(HWND p, const char *t, int x, int y, int w)
@@ -147,6 +310,16 @@ static void fill_modes(void)
             }
 }
 
+static BOOL CALLBACK shift_child(HWND c, LPARAM dy)
+{
+    RECT r;
+    GetWindowRect(c, &r);
+    POINT p = { r.left, r.top };
+    ScreenToClient(GetParent(c), &p);
+    SetWindowPos(c, NULL, p.x, p.y + (int)dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    return TRUE;
+}
+
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
@@ -154,11 +327,14 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
         switch (LOWORD(w)) {
         case ID_WIN: case ID_FS: case ID_EFFECT: enable_parts(); return 0;
         case ID_AUTO: if (HIWORD(w) == CBN_SELCHANGE) ini_set("autostart", auto_selected()); return 0;
-        case ID_START: save_ini(); start_game(h); DestroyWindow(h); return 0;
+        case ID_BUILD: save_ini(); choose_disks(h); return 0;
+        case ID_START: if (!game_ok || build_proc) return 0; save_ini(); start_game(h); DestroyWindow(h); return 0;
         case ID_SAVE: save_ini(); DestroyWindow(h); return 0;
         }
         break;
-    case WM_TIMER:                                      /* every 100 ms */
+    case WM_TIMER:
+        if (w == ID_BTIMER) { build_tick(h); return 0; }
+        /* every 100 ms: the auto-start countdown */
         if (countdown > 0) {
             if (ticks < GRACE_TICKS) { ticks++; GetCursorPos(&base_pos); return 0; }
             if (!getenv("WALKER_LAUNCHER_TEST") && user_input()) { countdown = 0; KillTimer(h, ID_TIMER); show_countdown(); return 0; }
@@ -185,6 +361,27 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
         SetWindowTextA(h_curve_t, b);
         return 0;
     }
+    case WM_VSCROLL: {       /* the window can be taller than a small screen: scroll it */
+        SCROLLINFO si = { sizeof si, SIF_ALL };
+        GetScrollInfo(h, SB_VERT, &si);
+        int pos = si.nPos;
+        switch (LOWORD(w)) {
+        case SB_LINEUP: pos -= 24; break;
+        case SB_LINEDOWN: pos += 24; break;
+        case SB_PAGEUP: pos -= (int)si.nPage; break;
+        case SB_PAGEDOWN: pos += (int)si.nPage; break;
+        case SB_THUMBTRACK: pos = si.nTrackPos; break;
+        }
+        int maxp = si.nMax - (int)si.nPage + 1;
+        if (pos > maxp) pos = maxp;
+        if (pos < 0) pos = 0;
+        if (pos != si.nPos) { ScrollWindowEx(h, 0, si.nPos - pos, NULL, NULL, NULL, NULL, SW_SCROLLCHILDREN | SW_INVALIDATE); si.fMask = SIF_POS; si.nPos = pos; SetScrollInfo(h, SB_VERT, &si, TRUE); }
+        return 0;
+    }
+    case WM_MOUSEWHEEL:
+        SendMessage(h, WM_VSCROLL, (short)HIWORD(w) > 0 ? SB_LINEUP : SB_LINEDOWN, 0);
+        SendMessage(h, WM_VSCROLL, (short)HIWORD(w) > 0 ? SB_LINEUP : SB_LINEDOWN, 0);
+        return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
     return DefWindowProcA(h, m, w, l);
@@ -197,6 +394,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show)
     char *sl = strrchr(dir, '\\');
     if (sl) sl[1] = 0;
     snprintf(ini, sizeof ini, "%swalker.ini", dir);
+    find_paths();
     fill_modes();
 
     InitCommonControls();
@@ -204,10 +402,18 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show)
     wc.lpfnWndProc = proc; wc.hInstance = hi; wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1); wc.lpszClassName = "WalkerLauncher";
     RegisterClassA(&wc);
-    RECT r = { 0, 0, 380, 838 };
-    AdjustWindowRect(&r, WS_CAPTION | WS_SYSMENU, FALSE);
-    HWND h = CreateWindowA("WalkerLauncher", "Walker - launcher", WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-                           (GetSystemMetrics(SM_CXSCREEN) - (r.right - r.left)) / 2, (GetSystemMetrics(SM_CYSCREEN) - (r.bottom - r.top)) / 2,
+    const int content_h = 838 + 62;
+    RECT work;
+    SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0);
+    RECT fr = { 0, 0, 380, 100 };
+    AdjustWindowRect(&fr, WS_CAPTION | WS_SYSMENU, FALSE);
+    int client_h = content_h, scrolled = 0;
+    if (client_h + (fr.bottom - fr.top - 100) > work.bottom - work.top) { client_h = work.bottom - work.top - (fr.bottom - fr.top - 100); scrolled = 1; }
+    DWORD wstyle = WS_CAPTION | WS_SYSMENU | WS_VISIBLE | (scrolled ? WS_VSCROLL : 0);
+    RECT r = { 0, 0, 380 + (scrolled ? GetSystemMetrics(SM_CXVSCROLL) : 0), client_h };
+    AdjustWindowRect(&r, wstyle, FALSE);
+    HWND h = CreateWindowA("WalkerLauncher", "Walker - launcher", wstyle,
+                           (work.left + work.right - (r.right - r.left)) / 2, (work.top + work.bottom - (r.bottom - r.top)) / 2,
                            r.right - r.left, r.bottom - r.top, NULL, NULL, hi, NULL);
 
     label(h, "Display", 16, 12, 100);
@@ -317,9 +523,17 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show)
         int a = ini_get("autostart", 10), sel = 3;
         for (int i = 0; i < N_AUTO; i++) if (auto_choices[i] == a) sel = i;
         SendMessage(h_auto, CB_SETCURSEL, sel, 0);
-        countdown = auto_choices[sel];
+        countdown = game_ok ? auto_choices[sel] : 0;     /* nothing to start before the game is built */
     }
     enable_parts();
+
+    /* the "Game files" section on top: everything made so far moves down by 62 px */
+    EnumChildWindows(h, shift_child, 62);
+    label(h, "Game files", 16, 10, 100);
+    h_gstat = label(h, "", 100, 10, 270);
+    h_build = check(h, "Choose your Walker disks and build the game ...", ID_BUILD, 16, 34, 348, BS_PUSHBUTTON);
+    if (scrolled) { SCROLLINFO si = { sizeof si, SIF_RANGE | SIF_PAGE | SIF_POS, 0, content_h, (UINT)client_h, 0 }; SetScrollInfo(h, SB_VERT, &si, TRUE); }
+    set_status();
 
     /* all child controls with the system's dialog font */
     HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
@@ -335,6 +549,10 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show)
         SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         SetForegroundWindow(h);
     }
+
+    /* test / scripting hook:  Walker Launcher.exe --disks a.adf b.adf c.adf  starts the build right away */
+    for (int i = 1; i < __argc; i++)
+        if (!strcmp(__argv[i], "--disks")) { start_build(h, __argv + i + 1, __argc - i - 1); break; }
 
     MSG msg;
     while (GetMessage(&msg, NULL, 0, 0) > 0) {

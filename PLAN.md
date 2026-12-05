@@ -331,3 +331,17 @@ területén pc-relatív rutinra nem készül alias (két `nwalker.ppd`-rutin té
 - walker.ini effect=0..3, scanlines=0..100 (default 60); Shift+F8 cycles; launcher "Screen effect" + "Scanline darkness".
 - Test hook: WALKER_HIDDEN=1 (hidden window), WALKER_WINSHOT=frame:file.bmp (reads back the rendered window).
 - curve=0..100 (default 50; 100 = twice the TV-like default) for CRT curved; launcher slider 'Screen curvature', active only with CRT curved.
+- Source of the game data: WHDLoad install 'WalkerCrunched' (Codetapper, v1.0 19.06.2002; Walker 1993 DMA/Psygnosis, 3 disks, from Chris Vella's original). Files are the original RNC files; hashes in tools/known_files.txt. ADF->exe pipeline: build_from_adf.sh / tools/prepare.py / tools/adf.py (added 2026-12-05, NOT pushed - user said not to push yet).
+
+## ADF -> exe from the launcher (2026-12-05, not pushed yet)
+- Walker.bat -> tools/bootstrap.ps1: asks, downloads WinLibs gcc 16.2.0 (276 MB), SDL2 2.32.10 mingw (14 MB), Python 3.12.10 embeddable (11 MB)
+  into toolchain/ (SHA-256 pinned; python hash is first-seen), builds game/Walker Launcher.exe via tools/build.py --launcher-only, starts it.
+- Launcher: "Game files" section (top), button -> GetOpenFileName (adf/zip, multi) -> toolchain python tools/build.py --disks ... (hidden, build.log,
+  last "[n/m]" line is the progress). Start is disabled until walker.exe + data exist; auto-start only if the game exists. Test hook: --disks a b c.
+- build.py needs -D_WIN32_WINNT=0x0A00 with WinLibs (CreateWaitableTimerExW). Never overwrite the running launcher exe during a normal build.
+- Launcher window scrolls when taller than the work area. Clean-room test passed: game built with the downloaded toolchain, level frame identical to the MSYS2 build.
+- Pitfall found: a trailing backslash before a closing quote in a CreateProcess command line escapes it (strip it from paths).
+- Cleanup (2026-12-05): build.py leaves game/cleanup.pending; the launcher, after starting walker.exe and seeing it still running 10 s later,
+  deletes toolchain/, build/, gen_all/, raw/, data/ and the __pycache__ dirs next to Walker.bat (only if Walker.bat and tools/build.py exist there).
+  Walker.bat with a finished game/ just opens the launcher (delete game/walker.exe to rebuild; the tools are downloaded again).
+- Pitfall (2026-12-05): the game needs data/disk1,disk2,disk3 (15-byte markers) or it loops on 'dos: cannot open data/disk3'. prepare.py/build.py now copy them. My earlier clean-room frame compare was invalid (both stuck); re-verified with a real level frame.

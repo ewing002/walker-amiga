@@ -1,0 +1,5 @@
+# Known good disk images of Walker (1993, Psygnosis), Fairlight crack, 3 disks.
+# CRC32  SHA-256  file name   (the file name does not matter, the checksums do)
+e55670ec c0104042d8bee6f4a2ab7ca70f26f20b706c2ca68a5b5f5e5e3948a75848444b Walker (1993)(Psygnosis)[cr FLT](Disk 1 of 3).adf
+22796c17 2a11bdbf4ac7e433e8fc1400162b00bedf6e53646da8e1c63e788be574fd1a33 Walker (1993)(Psygnosis)[cr FLT](Disk 2 of 3).adf
+64844d77 3d3dafdbbb5bbf4f270cdb827b52ec8d8d1a299ef6e05841e0151988ed6c745f Walker (1993)(Psygnosis)[cr FLT](Disk 3 of 3)[a].adf
